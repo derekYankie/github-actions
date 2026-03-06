@@ -1,0 +1,225 @@
+# Derek Afriyyie
+# March 07 2023
+name: Logzio-Sub-Account-Manager
+run-name: "Infra | Handle Logzio Sub-Accounts"
+
+on: 
+  workflow_dispatch:
+    inputs:
+      action: 
+        description: "Action to perform (check/add/delete):"
+        required: true
+        default: "check"
+        type: choice
+        options: 
+          - "check"
+          - "add" 
+          - "delete"
+      vcluster_name:
+        description: 'Environment name of the vCluster: (example: dev01)'
+        required: true
+  workflow_call:
+    inputs:
+      action:
+        required: true
+        type: string
+      vcluster_name:
+        required: true
+        type: string
+    secrets:
+      LOGZ_API_TOKEN:
+        required: true
+
+env:
+  LOGZ_API_TOKEN: ${{ secrets.LOGZ_API_TOKEN }}
+  LOGZ_ACCOUNTNAME: "${{ inputs.vcluster_name }}"
+  LOGZ_DASHBOARDS_ACCT_ID: ${{ secrets.LOGZ_ACCT_ID}
+  LOGZ_MAX_DAILY_GB: "10.0"
+  LOGZ_RESERVED_DAILY_GB: "1.0"
+  LOGZ_RETENTION_DAYS: "7"
+  LOGZ_EMAIL: "example-user@example.com"
+
+jobs:
+  manage-logzio-subaccount:
+    runs-on: python3
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        
+      - name: 📝 Print inputs of the pipeline
+        id: print
+        shell: bash
+        run: |
+          echo "Print inputs:"
+          echo "action: ${{ inputs.action }}"
+          echo "vCluster name: ${{ inputs.vcluster_name }}"
+          echo "LOGZ_ACCOUNTNAME: ${LOGZ_ACCOUNTNAME}"
+      
+      - name: 🛠 Check if logz Subaccount exists
+        if: inputs.action == 'check' || inputs.action == 'add' || inputs.action == 'delete'
+        shell: bash
+        run: |
+          echo "Check if Logz Sub-account for $LOGZ_ACCOUNTNAME exists:"
+          ACCT=$(curl                                                                   \
+                  --request GET                                                         \
+                  --url "https://api.logz.io/v1/account-management/time-based-accounts" \
+                  --header "X-API-TOKEN: ${LOGZ_API_TOKEN}" --silent | jq -c ".[] | select( .accountName == \"${LOGZ_ACCOUNTNAME}\")")
+
+          if [ -n "$ACCT" ]
+          then
+            echo "Logz subaccount $LOGZ_ACCOUNTNAME exists"
+            echo "ACCT Output: $ACCT" 
+            echo "LOGZ_ACCOUNT_EXISTS=true" >> "$GITHUB_ENV"
+          else 
+            echo "Logz subaccount with name $LOGZ_ACCOUNTNAME does not exist."
+            echo "LOGZ_ACCOUNT_EXISTS=false" >> "$GITHUB_ENV"
+          fi
+      
+      - name: 🏗️ Create Logz Sub-account
+        if: inputs.action == 'add'
+        id: manage-subaccounts-creation
+        shell: bash
+        run: |
+          if [[ "$LOGZ_ACCOUNT_EXISTS" == "true" ]]; then
+            echo "✅ Logz account already exists, so it cannot be added."
+            exit 0
+          fi
+
+          echo "Creating sub-account in Logz..."
+          json=$(cat <<-END
+              {
+                "email": "${LOGZ_EMAIL}",
+                "accountName": "${LOGZ_ACCOUNTNAME}",
+                "maxDailyGB": "${LOGZ_MAX_DAILY_GB}",
+                "retentionDays": "${LOGZ_RETENTION_DAYS}",
+                "reservedDailyGB": "${LOGZ_RESERVED_DAILY_GB}",
+                "isOwner": false,
+                "searchable": true,
+                "accessible": true,
+                "sharingObjectsAccounts": [
+                  ${LOGZ_DASHBOARDS_ACC_ID}
+                ],
+                "docSizeSetting": true,
+                "utilizationSettings": {
+                  "frequencyMinutes": 10,
+                  "utilizationEnabled": true
+                },
+                "isCapped": true
+              }
+          END
+          )
+
+          LOGZ_ACCT=$(curl                               \
+            --silent                                     \
+            --request POST                               \
+            --header "X-API-TOKEN: ${LOGZ_API_TOKEN}"    \
+            --header 'Accept: application/json'          \
+            --header 'Content-Type: application/json'    \
+            --write-out '{ "statusCode": %{http_code}}'  \
+            --data "${json}"                             \
+            "https://api.logz.io/v1/account-management/time-based-accounts" | jq -ren '[inputs] | add')
+          
+          statusCode=$(echo $LOGZ_ACCT | jq .statusCode)
+          if [[ $statusCode -ge "300" ]]; then
+            echo "❌ Error creating Logz.io Sub-account!"
+            echo LOGZ_ACCT_ERROR=$(echo $LOGZ_ACCT | jq -c '.errorCode')
+            exit 1
+          fi
+
+          echo "🔍 Checking for Logz.io account '${LOGZ_ACCOUNTNAME}' (with retry)..."
+          MAX_RETRIES=5
+          RETRY_INTERVAL=5
+          retry_count=0
+          while [[ $retry_count -lt $MAX_RETRIES ]]; do
+            ACCT=$(curl --silent --request GET \
+                  --url "https://api.logz.io/v1/account-management/time-based-accounts" \
+                  --header "X-API-TOKEN: ${LOGZ_API_TOKEN}" | jq -c ".[] | select(.accountName == \"${LOGZ_ACCOUNTNAME}\")")
+
+            if [[ -n "$ACCT" ]]; then
+              echo "✅ Logz.io account '${LOGZ_ACCOUNTNAME}' found after $retry_count retries."
+              echo "$ACCT" | jq .
+              break
+            fi
+            echo "⏳ Waiting for account to appear... Retry $((retry_count + 1))/$MAX_RETRIES"
+            sleep $RETRY_INTERVAL
+            retry_count=$((retry_count + 1))
+          done
+
+          if [[ -z "$ACCT" ]]; then
+            echo "❌ Account '${LOGZ_ACCOUNTNAME}' not found after ${MAX_RETRIES} retries (~$((MAX_RETRIES * RETRY_INTERVAL)) seconds)."
+            exit 1
+          fi
+
+          LOGZ_ACCT_ID=$(echo $LOGZ_ACCT | jq '.accountId')
+          accTOKEN=$(echo $LOGZ_ACCT | jq '.accountToken')
+          echo "Shipping Token for subaccount created: $accTOKEN"
+          echo "LOGZ_ACCT_TOKEN=$accTOKEN" >> $GITHUB_OUTPUT
+
+          ## create subaccount api token
+          SUB_API_TOKEN_NAME="AERA-PLATFORM-API-TOKEN"
+          SUBACCT_API_TOKEN=$(curl                                                \
+                                  --silent                                        \
+                                  -compressed                                     \
+                                  --request POST                                  \
+                                  --header "accept: application/json"             \
+                                  --header "content-type: application/json"       \
+                                  --header "X-API-TOKEN: ${LOGZ_API_TOKEN}"       \
+                                  --write-out '{ "statusCode": %{http_code}}'     \
+                                  --data "{ \"name\": \"${SUB_API_TOKEN_NAME}\", 
+                                            \"accountId\":$LOGZ_ACCT_ID
+                                          }"                                      \
+                                  "https://api.logz.io/v1/api-tokens/sub-account" | jq -ren '[inputs] | add')
+
+          statusCode=$(echo $SUBACCT_API_TOKEN | jq .statusCode)
+          if [[ $statusCode -ge "400" ]]
+          then
+            echo LOGZ_SUBACCT_ERROR=$(echo $SUBACCT_API_TOKEN | jq -c '.errorCode')
+            exit 1
+          fi
+
+          subaccAPI_TOKEN=$(echo $SUBACCT_API_TOKEN | jq '.token')
+          echo "API Token for Sub-account created: $subaccAPI_TOKEN"
+          echo "LOGZ_SUBACCT_TOKEN=$subaccAPI_TOKEN" >> $GITHUB_OUTPUT
+
+      - name: 🗑️ Delete Logz Sub-account 
+        if: inputs.action == 'delete'
+        id: manage-subaccount-deletion
+        shell: bash
+        run: |
+          if [[ "$LOGZ_ACCOUNT_EXISTS" == "false" ]]; then
+            echo "Logz account does not exist, so it cannot be deleted."
+            exit 0
+          fi
+
+          echo "Deleting subaccount in Logz..."
+          LOGZ_ACCT_ID=$(curl                                       \
+            --silent                                               \
+            --request GET                                          \
+            --url "https://api.logz.io/v1/account-management/time-based-accounts" \
+            --header "X-API-TOKEN: ${LOGZ_API_TOKEN}"             \
+            | jq -r ".[] | select(.accountName == \"${LOGZ_ACCOUNTNAME}\").accountId")
+          
+          if [ -z "$LOGZ_ACCT_ID" ]; then
+            echo "❌ Failed to retrieve account ID for $LOGZ_ACCOUNTNAME"
+            exit 1
+          fi
+          
+          DELETE_RESPONSE=$(curl                          \
+            --silent                                    \
+            --request DELETE                            \
+            --header "X-API-TOKEN: ${LOGZ_API_TOKEN}"  \
+            --write-out '{ "statusCode": %{http_code}}' \
+            "https://api.logz.io/v1/account-management/time-based-accounts/${LOGZ_ACCT_ID}" | jq -ren '[inputs] | add')
+          
+          statusCode=$(echo $DELETE_RESPONSE | jq .statusCode)
+          if [[ $statusCode -ge "300" ]]; then
+            echo "❌ Error deleting Logz Sub-account!"
+            echo LOGZ_DELETE_ERROR=$(echo $DELETE_RESPONSE | jq -c '.errorCode')
+            exit 1
+          fi
+
+          echo "✅ Logz Sub-account $LOGZ_ACCOUNTNAME deleted successfully."
+
+    outputs:
+      LOGZ_ACCT_TOKEN: ${{ steps.manage-subaccounts-creation.outputs.LOGZ_ACCT_TOKEN }}
+      LOGZ_SUBACCT_TOKEN: ${{ steps.manage-subaccounts-creation.outputs.LOGZ_SUBACCT_TOKEN }}
